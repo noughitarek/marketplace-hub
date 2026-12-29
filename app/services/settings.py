@@ -25,8 +25,7 @@ DEFAULTS = {
     "ecotrack_boutique": "",
     "ecotrack_default_weight": "1",
     "ecotrack_ask_collection": "0",
-    # gemini
-    "gemini_api_key": "",
+    # gemini (the API keys live in their own table, see gemini_keys.py)
     "gemini_model": "gemini-2.5-flash",
     "gemini_temperature": "0.6",
     "ai_cache_ttl_hours": "168",
@@ -38,7 +37,7 @@ DEFAULTS = {
     # userscript auth
     "agent_api_key": "",
 }
-SECRET_KEYS = {"ecotrack_token", "gemini_api_key", "agent_api_key"}
+SECRET_KEYS = {"ecotrack_token", "agent_api_key"}
 
 
 def get(key, default=None):

@@ -9,9 +9,9 @@ from sqlalchemy import or_
 from werkzeug.utils import secure_filename
 
 from ..extensions import db
-from ..models import (ORDER_STATUSES, AIResponse, Conversation, ImageAsset, Order, OrderItem, Product, Purchase, PurchaseItem,
+from ..models import (ORDER_STATUSES, AIResponse, Conversation, GeminiKey, ImageAsset, Order, OrderItem, Product, Purchase, PurchaseItem,
                       StockMovement, TaskRun, Worker, utcnow)
-from ..services import gemini, geo, orders as order_svc, ref, settings, stats
+from ..services import gemini, gemini_keys, geo, orders as order_svc, ref, settings, stats
 from ..services.ecotrack import EcotrackClient, EcotrackError
 from ..services.phones import normalize
 
@@ -362,7 +362,7 @@ def purchase_delete(pid):
 def workers():
     ws = Worker.query.order_by(Worker.last_seen.desc().nullslast()).all()
     counts = dict(db.session.query(Conversation.worker_id, db.func.count()).group_by(Conversation.worker_id).all())
-    return render_template("workers.html", workers=ws, counts=counts, ai_ready=bool(settings.get("gemini_api_key")))
+    return render_template("workers.html", workers=ws, counts=counts, ai_ready=gemini_keys.available())
 
 
 @bp.route("/workers/<wid>", methods=["GET", "POST"])
@@ -566,7 +566,44 @@ def settings_page():
         if k != "agent_api_key":
             s[k] = ""
     runs = TaskRun.query.order_by(TaskRun.id.desc()).limit(12).all()
-    return render_template("settings.html", s=s, masked=masked, runs=runs, base_url=request.url_root.rstrip("/"))
+    return render_template("settings.html", s=s, masked=masked, runs=runs, base_url=request.url_root.rstrip("/"),
+                           gemini_keys=gemini_keys.overview())
+
+
+@bp.post("/settings/gemini-keys")
+def gemini_keys_add():
+    added, duplicates, invalid = gemini_keys.add_many(request.form.get("keys", ""))
+    parts = [f"{added} key(s) added"]
+    if duplicates:
+        parts.append(f"{duplicates} already saved")
+    if invalid:
+        parts.append(f"{invalid} line(s) ignored because they do not look like a key")
+    flash("Gemini: " + ", ".join(parts) + ".", "ok" if added and not invalid else "warn")
+    return redirect(url_for("web.settings_page", _anchor="gemini-keys"))
+
+
+@bp.post("/settings/gemini-keys/<int:kid>/<action>")
+def gemini_key_action(kid, action):
+    k = db.session.get(GeminiKey, kid)
+    if not k or action not in ("test", "toggle", "delete"):
+        flash("Unknown key or action.", "error")
+        return redirect(url_for("web.settings_page", _anchor="gemini-keys"))
+    name = f"{k.label or f'Key {k.id}'} ({gemini_keys.mask(k.key)})"
+    if action == "test":
+        error = gemini.check_key(k.key)
+        if error:
+            flash(f"{name}: {error}", "error")
+        else:
+            k.rejected_until = None  # valid again; used-up quota still has to wait
+            flash(f"{name}: Google accepts this key.", "ok")
+    elif action == "toggle":
+        k.enabled = not k.enabled
+        flash(f"{name} is {'active' if k.enabled else 'paused'}.", "ok")
+    else:
+        db.session.delete(k)
+        flash(f"{name} deleted.", "ok")
+    db.session.commit()
+    return redirect(url_for("web.settings_page", _anchor="gemini-keys"))
 
 
 @bp.post("/tasks/<name>/run")

@@ -61,8 +61,9 @@ def create_app(config_object=Config):
                 conn.commit()
         except Exception:
             pass
-        from .services import settings
+        from .services import gemini_keys, settings
         settings.ensure_agent_key()
+        gemini_keys.import_legacy_key()
 
     if app.config["SCHEDULER_ENABLED"]:
         from . import tasks

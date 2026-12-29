@@ -16,8 +16,7 @@
 <div class="f"><label for="ac">Ask for pickup when dispatching</label><select id="ac" name="ecotrack_ask_collection"><option value="0" {{ 'selected' if s.ecotrack_ask_collection!='1' }}>No</option><option value="1" {{ 'selected' if s.ecotrack_ask_collection=='1' }}>Yes</option></select></div></div>
 <button class="btn sm" name="action" value="test_ecotrack">Save and test token</button></div>
 
-<div class="card"><h2>Assistant (Gemini)</h2><div class="row">
-<div class="f"><label for="gk">Gemini API key</label><input id="gk" type="password" name="gemini_api_key" autocomplete="off" placeholder="{{ 'saved - leave blank to keep' if masked.gemini_api_key else 'paste key' }}"></div>
+<div class="card"><h2>Assistant (Gemini)</h2><p class="sub">API keys are managed below, in <a href="#gemini-keys">Gemini API keys</a>.</p><div class="row">
 <div class="f"><label for="gm">Model</label><input id="gm" name="gemini_model" value="{{ s.gemini_model }}"></div>
 <div class="f"><label for="gt">Temperature</label><input id="gt" name="gemini_temperature" value="{{ s.gemini_temperature }}"></div></div>
 <div class="row"><div class="f"><label for="ct">Cache answers for (hours)</label><input id="ct" type="number" name="ai_cache_ttl_hours" value="{{ s.ai_cache_ttl_hours }}"></div>
@@ -33,6 +32,25 @@
 <table><tbody>{% for r in runs %}<tr><td class="small nowrap">{{ r.started_at|localdt('%d/%m %H:%M') }}</td><td class="small">{{ r.name }}</td><td><span class="pill {{ 'ok' if r.ok else 'bad' }}">{{ 'ok' if r.ok else 'failed' }}</span></td><td class="small">{{ r.message }}</td></tr>{% else %}<tr><td class="muted small">No runs yet.</td></tr>{% endfor %}</tbody></table></div>
 <div class="actions" style="margin-bottom:22px"><button class="btn primary" name="action" value="save">Save settings</button></div>
 </form>
+
+<div class="card" id="gemini-keys" style="max-width:860px"><h2>Gemini API keys</h2>
+<p class="sub">Each new message uses the next key in turn. When a key has used up its quota it rests until Google allows it again, and the message is retried with the following key.</p>
+<div class="tbl"><table><thead><tr><th>Key</th><th>Status</th><th class="r">Today</th><th class="r">Total</th><th>Last used</th><th></th></tr></thead><tbody>
+{% for k in gemini_keys %}<tr><td><b>{{ k.label }}</b><div class="small"><code>{{ k.masked }}</code></div></td>
+<td><span class="pill {{ {'ready':'ok','resting':'draft','rejected':'bad'}.get(k.status, '') }}">{{ {'ready':'ready','resting':'quota used up','rejected':'refused by Google','paused':'paused'}[k.status] }}</span>
+{% for model, until in k.rest %}<div class="small muted">{{ model }}: back {{ until|localdt }}</div>{% endfor %}
+{% if k.error %}<details class="small"><summary class="muted">Last error</summary>{{ k.error }}</details>{% endif %}</td>
+<td class="r">{{ k.today }}</td><td class="r">{{ k.total }}</td><td class="small nowrap">{{ k.last_used_at|localdt if k.last_used_at else 'never' }}</td>
+<td><div class="actions" style="justify-content:flex-end;flex-wrap:nowrap">
+<form method="post" action="{{ url_for('web.gemini_key_action', kid=k.id, action='test') }}"><input type="hidden" name="_csrf" value="{{ csrf_token }}"><button class="btn sm" aria-label="Test {{ k.label }}">Test</button></form>
+<form method="post" action="{{ url_for('web.gemini_key_action', kid=k.id, action='toggle') }}"><input type="hidden" name="_csrf" value="{{ csrf_token }}"><button class="btn sm" aria-label="{{ 'Pause' if k.enabled else 'Resume' }} {{ k.label }}">{{ 'Pause' if k.enabled else 'Resume' }}</button></form>
+<form method="post" action="{{ url_for('web.gemini_key_action', kid=k.id, action='delete') }}" onsubmit="return confirm('Delete this key?')"><input type="hidden" name="_csrf" value="{{ csrf_token }}"><button class="btn sm danger" aria-label="Delete {{ k.label }}">Delete</button></form></div></td></tr>
+{% else %}<tr><td colspan="6" class="muted">No key yet, so no answers can be generated.</td></tr>{% endfor %}</tbody></table></div>
+<form method="post" action="{{ url_for('web.gemini_keys_add') }}" style="margin-top:14px"><input type="hidden" name="_csrf" value="{{ csrf_token }}">
+<div class="f"><label for="nk">Add keys, one per line. You can put a name before the key.</label>
+<textarea id="nk" name="keys" style="font-family:ui-monospace,Consolas,monospace" autocomplete="off" spellcheck="false" required placeholder="Shop account AIza...&#10;AIza..."></textarea>
+<div class="small muted">Google counts free quota per project, so keys from the same Google project share one quota. Use one key per project.</div></div>
+<button class="btn primary">Add keys</button></form></div>
 
 <div class="card" style="max-width:860px"><h2>Run a task now</h2><div class="actions">
 <form method="post" action="{{ url_for('web.run_task_now', name='scan_phones') }}"><input type="hidden" name="_csrf" value="{{ csrf_token }}"><button class="btn sm">Scan messages for phone numbers</button></form>

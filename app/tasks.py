@@ -7,7 +7,7 @@ from sqlalchemy import or_, update
 
 from .extensions import db
 from .models import (ECO_FINAL, Conversation, Message, Order, OrderItem, Product, TaskLock, TaskRun, utcnow)
-from .services import gemini, geo, orders as order_svc, ref, settings
+from .services import gemini, gemini_keys, geo, orders as order_svc, ref, settings
 from .services.ecotrack import EcotrackClient, EcotrackError
 from .services.phones import extract_phones
 
@@ -76,7 +76,7 @@ def _create_draft_order(conv, phone):
               customer_name=conv.customer_name or "", phone=phone,
               shipping_fee=settings.get_int("default_shipping_fee", 0))
     note, product, qty = [], _match_product(conv.item_title), 1
-    if settings.get_bool("auto_extract_with_ai") and settings.get("gemini_api_key"):
+    if settings.get_bool("auto_extract_with_ai") and gemini_keys.available():
         try:
             data = gemini.extract_order_fields(conv)
             if data.get("customer_name"): o.customer_name = str(data["customer_name"])[:200]

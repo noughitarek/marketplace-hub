@@ -25,6 +25,22 @@ class Setting(db.Model):
     value = db.Column(db.Text, default="")
 
 
+class GeminiKey(db.Model):
+    """One Gemini API key of the round-robin pool (see services/gemini_keys.py)."""
+    id = db.Column(db.Integer, primary_key=True)
+    label = db.Column(db.String(80), default="")
+    key = db.Column(db.String(200), unique=True, nullable=False)
+    enabled = db.Column(db.Boolean, default=True, nullable=False)
+    last_used_at = db.Column(db.DateTime)
+    rest = db.Column(db.JSON)                          # {model: ISO time (UTC) until which its quota is used up}
+    rejected_until = db.Column(db.DateTime)            # Google refused the key itself
+    last_error = db.Column(db.Text)
+    day = db.Column(db.Date)                           # Pacific day that day_count belongs to
+    day_count = db.Column(db.Integer, default=0)
+    total_count = db.Column(db.Integer, default=0)
+    created_at = db.Column(db.DateTime, default=utcnow)
+
+
 class TaskLock(db.Model):
     name = db.Column(db.String(80), primary_key=True)
     locked_until = db.Column(db.DateTime, default=utcnow)

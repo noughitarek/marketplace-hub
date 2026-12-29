@@ -5,16 +5,19 @@ import json
 import os
 import re
 import time
-from datetime import timedelta
+from datetime import timedelta, timezone
 
 import requests
 from flask import current_app
 
 from ..extensions import db
 from ..models import AICache, AIResponse, Conversation, ImageAsset, Product, utcnow
-from . import settings
+from . import gemini_keys, settings
 
-ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+MODEL_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}"
+ENDPOINT = MODEL_URL + ":generateContent"
+TOTAL_TIMEOUT = 60     # seconds for all attempts together; the browser agent gives up after 70
+MIN_ATTEMPT_TIME = 5   # do not start another attempt with less time than this
 NO_REPLY = "[NO_REPLY]"
 
 
@@ -22,10 +25,12 @@ class GeminiError(Exception):
     pass
 
 
+class _TryNextKey(Exception):
+    """This request failed, but another key may succeed."""
+
+
 def _call(model, system, contents, temperature, json_mode=False, max_tokens=2048):
-    key = settings.get("gemini_api_key")
-    if not key:
-        raise GeminiError("Gemini API key is not configured (Settings → Assistant).")
+    """Send the request with the next key of the pool; move on to the following key while keys fail."""
     body = {
         "system_instruction": {"parts": [{"text": system}]},
         "contents": contents,
@@ -33,18 +38,78 @@ def _call(model, system, contents, temperature, json_mode=False, max_tokens=2048
     }
     if json_mode:
         body["generationConfig"]["responseMimeType"] = "application/json"
-    try:
-        r = requests.post(ENDPOINT.format(model=model), json=body, timeout=60,
-                          headers={"x-goog-api-key": key, "Content-Type": "application/json"})
-    except requests.RequestException as e:
-        raise GeminiError(f"Cannot reach Gemini: {e}")
-    if r.status_code != 200:
+
+    deadline = time.monotonic() + TOTAL_TIMEOUT
+    tried, last_error = set(), None
+    while (left := deadline - time.monotonic()) > MIN_ATTEMPT_TIME:
+        row = gemini_keys.claim(model, exclude=tried)
+        if row is None:
+            break
+        tried.add(row.id)
         try:
-            msg = r.json().get("error", {}).get("message", r.text[:200])
-        except ValueError:
-            msg = r.text[:200]
-        raise GeminiError(f"Gemini HTTP {r.status_code}: {msg}")
-    data = r.json()
+            data = _request(row, model, body, timeout=left)
+        except _TryNextKey as e:
+            last_error = str(e)
+            continue
+        gemini_keys.record_success(row.id)
+        return _parse(data)
+    raise GeminiError(_no_key_message(model, last_error))
+
+
+def _request(row, model, body, timeout):
+    try:
+        r = requests.post(ENDPOINT.format(model=model), json=body, timeout=timeout,
+                          headers={"x-goog-api-key": row.key, "Content-Type": "application/json"})
+    except requests.RequestException as e:
+        raise GeminiError(f"Cannot reach Gemini: {e}")  # not the key's fault
+    if r.status_code == 200:
+        return r.json()
+
+    try:
+        err = r.json().get("error") or {}
+    except (ValueError, AttributeError):
+        err = {}
+    # Google sometimes quotes the key in the message; it must not reach logs, pages or the agent
+    msg = str(err.get("message") or r.text[:200]).replace(row.key, gemini_keys.mask(row.key))
+    msg = f"Gemini HTTP {r.status_code}: {msg}"
+    details = [d for d in err.get("details") or [] if isinstance(d, dict)]
+
+    if r.status_code == 429:
+        gemini_keys.record_exhausted(row.id, model, _rest_until(details), msg)
+        raise _TryNextKey(msg)
+    if r.status_code in (401, 403) or any(d.get("reason") == "API_KEY_INVALID" for d in details):
+        gemini_keys.record_rejected(row.id, msg)
+        raise _TryNextKey(msg)
+    if r.status_code >= 500:  # Google is overloaded: the key stays in rotation
+        raise _TryNextKey(msg)
+    raise GeminiError(msg)  # wrong model name, bad request...: every key would fail the same way
+
+
+def _rest_until(details):
+    """How long an exhausted key must rest, from the details of a 429 answer."""
+    quotas = [str(v.get("quotaId", "")) for d in details for v in d.get("violations") or [] if isinstance(v, dict)]
+    if any("PerDay" in q for q in quotas):
+        return gemini_keys.next_daily_reset()
+    seconds = gemini_keys.MINUTE_REST
+    for d in details:
+        m = re.fullmatch(r"(\d+(?:\.\d+)?)s", str(d.get("retryDelay", "")))
+        if m:
+            seconds = float(m.group(1)) + 1
+    return utcnow() + timedelta(seconds=seconds)
+
+
+def _no_key_message(model, last_error):
+    free_at = gemini_keys.next_free_at(model)
+    if free_at is None:
+        return "No Gemini API key is active (Settings → Gemini API keys)."
+    if free_at <= utcnow():  # keys are left, but Google's servers failed or time ran out
+        return last_error or "Gemini did not answer in time."
+    local = free_at.replace(tzinfo=timezone.utc).astimezone(settings.tz())
+    return (f"No Gemini API key can be used for {model} right now; next one at {local:%d/%m %H:%M}."
+            + (f" Last error: {last_error}" if last_error else ""))
+
+
+def _parse(data):
     cands = data.get("candidates") or []
     if not cands:
         raise GeminiError(f"Gemini returned no candidates: {data.get('promptFeedback', '')}")
@@ -52,6 +117,22 @@ def _call(model, system, contents, temperature, json_mode=False, max_tokens=2048
     text = "".join(p.get("text", "") for p in parts).strip()
     usage = data.get("usageMetadata") or {}
     return text, usage.get("promptTokenCount"), usage.get("candidatesTokenCount")
+
+
+def check_key(key):
+    """Ask Google whether the key works for the shop's model, without spending quota. Returns an error or None."""
+    model = settings.get("gemini_model")
+    try:
+        r = requests.get(MODEL_URL.format(model=model), timeout=15, headers={"x-goog-api-key": key})
+    except requests.RequestException as e:
+        return f"Cannot reach Gemini: {e}"
+    if r.status_code == 200:
+        return None
+    try:
+        msg = r.json()["error"]["message"]
+    except (ValueError, KeyError, TypeError):
+        msg = r.text[:200]
+    return f"HTTP {r.status_code}: {msg}".replace(key, gemini_keys.mask(key))
 
 
 def _to_contents(messages):
